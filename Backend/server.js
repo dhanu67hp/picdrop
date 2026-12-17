@@ -1,4 +1,3 @@
-
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -34,6 +33,70 @@ if (!fs.existsSync(uploadDir)) {
     fs.mkdirSync(uploadDir, { recursive: true });
 }
 
+// =================================
+// ROOM AUTO-CLEANUP
+// =================================
+
+const roomCleanupTimers = new Map();
+const ROOM_DELETE_DELAY = 60 * 1000; // 60 seconds
+
+function cancelRoomCleanup(roomId) {
+    const timer = roomCleanupTimers.get(roomId);
+
+    if (timer) {
+        clearTimeout(timer);
+        roomCleanupTimers.delete(roomId);
+        console.log(`Room cleanup cancelled: ${roomId}`);
+    }
+}
+
+function scheduleRoomCleanup(roomId) {
+    if (!rooms[roomId]) return;
+
+    if ((rooms[roomId].onlineUsers || []).length > 0) return;
+
+    cancelRoomCleanup(roomId);
+
+    console.log(`Room ${roomId} scheduled for deletion in 60 seconds`);
+
+    const timer = setTimeout(() => {
+        if (!rooms[roomId]) {
+            roomCleanupTimers.delete(roomId);
+            return;
+        }
+
+        if ((rooms[roomId].onlineUsers || []).length === 0) {
+
+            // DELETE ALL UPLOADED FILES
+            (rooms[roomId].files || []).forEach(file => {
+                const filePath = path.join(uploadDir, file.fileName);
+
+                try {
+                    if (fs.existsSync(filePath)) {
+                        fs.unlinkSync(filePath);
+                    }
+                } catch (error) {
+                    console.error("File cleanup error:", error);
+                }
+            });
+
+            // DELETE ROOM
+            delete rooms[roomId];
+
+            console.log(`Room permanently deleted: ${roomId}`);
+        }
+
+        roomCleanupTimers.delete(roomId);
+
+    }, ROOM_DELETE_DELAY);
+
+    roomCleanupTimers.set(roomId, timer);
+}
+
+// =================================
+// MULTER STORAGE
+// =================================
+
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
         cb(null, uploadDir);
@@ -49,7 +112,10 @@ const upload = multer({
     storage: storage
 });
 
+// =================================
 // HOME ROUTE
+// =================================
+
 app.get("/", (req, res) => {
     res.send("PicConnect Backend Server is Running!");
 });
@@ -314,9 +380,15 @@ io.on("connection", (socket) => {
                 "online-users",
                 rooms[oldRoom].onlineUsers
             );
+
+            // SCHEDULE OLD ROOM CLEANUP
+            scheduleRoomCleanup(oldRoom);
         }
 
         // JOIN NEW ROOM
+        // CANCEL PENDING CLEANUP IF SOMEONE REJOINS
+        cancelRoomCleanup(roomId);
+
         socket.join(roomId);
 
         socket.roomId = roomId;
@@ -612,6 +684,9 @@ io.on("connection", (socket) => {
                 "online-users",
                 rooms[roomId].onlineUsers
             );
+
+            // SCHEDULE ROOM DELETION IF EMPTY
+            scheduleRoomCleanup(roomId);
 
             console.log("User left room:", roomId);
         }
